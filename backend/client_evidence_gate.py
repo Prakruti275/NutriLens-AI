@@ -78,6 +78,13 @@ _MAJOR_NUTRIENTS = {
     "saturated fat",
     "sodium",
 }
+# Accept common ML Kit glyph substitutions in the heading only. The original
+# lines, amounts and ingredient statements are still parsed and stored verbatim.
+_NUTRITION_HEADING = re.compile(
+    r"^\s*(?:nutr[i1l]t[i1l]?[o0]n(?:al)?\s*(?:facts?|information|info|values?)"
+    r"|amount\s+per\s+serving)\s*[:.-]?\s*$",
+    re.I,
+)
 _EXPLICIT_ALLERGEN_LINE = re.compile(
     r"^\s*(?:may\s+contains?|contains?|all?ergens?(?:\s+information)?)\b", re.I
 )
@@ -160,6 +167,9 @@ def _full_region(evidence: ClientOcrEvidence, region_type: str) -> Region:
 
 
 def _has_implausible_value(nutrition: NutritionExtraction) -> bool:
+    serving_scale = 1.0
+    serving_index = -1
+    base_index = -1
     if nutrition.serving_size_value:
         try:
             val = float(nutrition.serving_size_value)
@@ -167,6 +177,16 @@ def _has_implausible_value(nutrition: NutritionExtraction) -> bool:
             max_serving = _MAX_SERVING_SIZE.get(unit, _MAX_SERVING_SIZE[""])
             if not math.isfinite(val) or val <= 0 or val > max_serving:
                 return True
+            columns = nutrition.table_columns
+            base = f"per 100 {unit}"
+            if (
+                (nutrition.basis, unit) in {("PER_100_G", "g"), ("PER_100_ML", "ml")}
+                and columns.count(base) == 1
+                and columns.count("per serving") == 1
+            ):
+                serving_index = columns.index("per serving")
+                base_index = columns.index(base)
+                serving_scale = val / 100
         except (TypeError, ValueError):
             return True
 
@@ -191,8 +211,21 @@ def _has_implausible_value(nutrition: NutritionExtraction) -> bool:
                 index < len(nutrition.table_columns) and "100" in nutrition.table_columns[index]
             )
             if is_per_100:
+                # A serving larger than 100 g/ml may legitimately exceed a
+                # per-100 limit. Only scale when both columns are identifiable.
+                compare_value = value
+                if (
+                    index == serving_index
+                    and serving_scale > 1
+                    and base_index < min(len(values), len(units))
+                    and unit in {"kcal", "kj", "g", "mg", "mcg"}
+                    and units[base_index] == units[index]
+                ):
+                    compare_value /= serving_scale
+                if "energy" in canonical and unit == "kj":
+                    compare_value /= 4.184
                 for nutrient_key, max_100 in _NUTRIENT_PER_100_MAX.items():
-                    if nutrient_key in canonical and value > max_100:
+                    if nutrient_key in canonical and compare_value > max_100:
                         return True
     return False
 
@@ -253,7 +286,8 @@ def classify_client_evidence(
     positioned_count = sum(line.bounding_box is not None for line in lines)
     nutrition_region = text_region(
         lines,
-        terms=NUTRITION_TERMS,
+        terms=NUTRITION_TERMS
+        | {line.text.casefold() for line in lines if _NUTRITION_HEADING.fullmatch(line.text)},
         region_type="nutrition_table",
         view_id="client-android-ocr",
         stop_terms=NUTRITION_STOP_TERMS,
