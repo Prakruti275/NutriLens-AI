@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
+import psycopg
 import redis.asyncio as redis_async
 from redis.exceptions import RedisError
 
@@ -15,6 +17,7 @@ from ai.food_understanding.schemas import InputKind, ViewType
 from backend.ai_worker_client import RemoteAIWorkerError, run_remote_scan
 from backend.settings import settings
 
+logger = logging.getLogger(__name__)
 _WAKE_QUEUE = "nutrilens:scan-jobs:wake:v1"
 
 
@@ -59,15 +62,26 @@ class ScanJobDispatcher:
             return
 
     async def _run(self) -> None:
+        retry_delay = 1.0
         while not self._stop.is_set():
+            self._wake.clear()
             available = settings.scan_job_dispatch_concurrency - len(self._active)
             if available > 0:
-                claimed = await asyncio.to_thread(self._claim, available)
+                try:
+                    claimed = await asyncio.to_thread(self._claim, available)
+                except psycopg.OperationalError:
+                    # A fresh claim respects existing leases even if the last commit
+                    # was ambiguous. Only shutdown should interrupt outage backoff.
+                    logger.warning("Scan queue unavailable, retrying in %.1fs", retry_delay)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop.wait(), timeout=retry_delay)
+                    retry_delay = min(30.0, retry_delay * 2)
+                    continue
+                retry_delay = 1.0
                 for job in claimed:
                     task = asyncio.create_task(self._process(job), name=f"scan-job:{job['job_id']}")
                     self._active.add(task)
                     task.add_done_callback(self._active.discard)
-            self._wake.clear()
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=settings.scan_job_poll_seconds)
 
