@@ -298,9 +298,19 @@ async def _create_scan_job(
             evidence_decision if created else ClientEvidenceDecision.FALLBACK_REQUIRED.value
         )
         response.client_evidence_reasons = (
-            evidence_reasons if created else ["EXISTING_SERVER_JOB_REUSED_AS_STORED"]
+            evidence_reasons
+            if created
+            else ["EXISTING_SERVER_JOB_REUSED_AS_STORED", *evidence_reasons]
         )
         response.server_fallback_required = True
+    if evidence_json is not None:
+        # Only server-defined codes. No OCR, image, user or job identifiers.
+        logging.getLogger("uvicorn.error").info(
+            "client_scan decision=%s reused=%s reasons=%s",
+            response.client_evidence_decision,
+            not created,
+            ",".join(response.client_evidence_reasons) or "none",
+        )
     return response
 
 
@@ -469,7 +479,12 @@ async def create_single_scan_job(
     )
 
 
-@router.get("/jobs/{job_id}", response_model=ScanJobStatus)
+# Polls have no stored reasons. Omit the field so clients retain the submission's reasons.
+@router.get(
+    "/jobs/{job_id}",
+    response_model=ScanJobStatus,
+    response_model_exclude={"client_evidence_reasons"},
+)
 async def get_scan_job(job_id: str, user: Annotated[User, Depends(current_user)]) -> ScanJobStatus:
     if postgres_store is None:
         raise HTTPException(status_code=404, detail="Scan job not found.")
