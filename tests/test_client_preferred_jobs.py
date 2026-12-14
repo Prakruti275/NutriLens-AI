@@ -368,8 +368,9 @@ def test_api_fast_job_duplicate_quota_owner_and_refresh(monkeypatch, bound_evide
     "mode,bad_digest", [("shadow", False), ("disabled", False), ("preferred", True)]
 )
 def test_api_shadow_and_rejected_evidence_keep_worker_path(
-    monkeypatch, bound_evidence, mode, bad_digest
+    monkeypatch, bound_evidence, mode, bad_digest, caplog
 ):
+    caplog.set_level("INFO", logger="uvicorn.error")
     store = MemoryJobStore()
     monkeypatch.setattr(r3_api, "postgres_store", store)
     monkeypatch.setattr(
@@ -391,9 +392,11 @@ def test_api_shadow_and_rejected_evidence_keep_worker_path(
             r3_api.settings, android_client_preferred_user_ids=(_test_user(f"fallback-{mode}").id,)
         ),
     )
-    response = TestClient(app).post(
+    client = TestClient(app)
+    headers = _headers(f"fallback-{mode}")
+    response = client.post(
         "/api/v1/scan/jobs/image",
-        headers=_headers(f"fallback-{mode}"),
+        headers=headers,
         data={"evidence_json": json.dumps(evidence)},
         files={"file": ("label.png", image, "image/png")},
     )
@@ -401,8 +404,85 @@ def test_api_shadow_and_rejected_evidence_keep_worker_path(
     assert response.json()["status"] == "QUEUED"
     assert response.json()["server_fallback_required"] is True
     assert response.json()["client_evidence_reasons"]
+    poll = client.get(f"/api/v1/scan/jobs/{response.json()['job_id']}", headers=headers)
+    assert poll.status_code == 200
+    assert poll.json()["status"] == "QUEUED"
+    assert "client_evidence_reasons" not in poll.json()
+    assert response.json()["client_evidence_reasons"][0] in caplog.text
+    assert evidence["source_image_sha256"] not in caplog.text
+    assert evidence["blocks"][0]["text"] not in caplog.text
+    if bad_digest:
+        retry = client.post(
+            "/api/v1/scan/jobs/image",
+            headers=headers,
+            data={"evidence_json": json.dumps(evidence)},
+            files={"file": ("label.png", image, "image/png")},
+        )
+        assert retry.json()["client_evidence_reasons"] == [
+            "EXISTING_SERVER_JOB_REUSED_AS_STORED",
+            "SOURCE_IMAGE_SHA256_MISMATCH",
+        ]
     assert len(queued) == len(store.images) == 1
     assert store.scans == {}
+
+
+@pytest.mark.parametrize("heading", ["NutritonFacts", "NUTRlTlON FACTS", "Nutr1tion Info"])
+def test_product_recovers_ocr_heading_without_rewriting_evidence(
+    monkeypatch, bound_evidence, heading
+):
+    image, evidence = bound_evidence
+    evidence["blocks"][0]["lines"][0]["text"] = heading
+    result = _prepare(monkeypatch, (image, evidence))
+    assert heading in result.ocr_results["client-android-ocr"].text
+    assert result.nutrition.basis == "PER_100_ML"
+    assert len(result.nutrition.table_rows) == 6
+    assert result.ingredients.allergen_text == "Contains: Soy"
+
+
+@pytest.mark.parametrize(
+    "energy,accepted",
+    [("1680 kJ", True), ("1680 kcal", False), ("4100 kJ", False)],
+)
+def test_energy_bounds_use_the_declared_unit(monkeypatch, bound_evidence, energy, accepted):
+    _prepare(monkeypatch, bound_evidence)
+    image, evidence = bound_evidence
+    evidence["blocks"][0]["lines"][2]["text"] = f"Energy {energy}"
+    result, _, reasons = r3_api._prepare_client_job_result(
+        json.dumps(evidence),
+        [ImagePayload(image, "label.png", "image/png", ViewType.GENERAL)],
+        InputKind.PRODUCT,
+        "fixture-owner",
+    )
+    if accepted:
+        assert result is not None
+        row = next(row for row in result.nutrition.table_rows if row.label == "energy")
+        assert row.values == ["1680"]
+        assert row.units == ["kj"]
+    else:
+        assert result is None
+        assert "IMPLAUSIBLE_NUTRIENT_VALUE" in reasons
+
+
+@pytest.mark.parametrize("serving_first", [True, False])
+def test_large_serving_uses_its_own_column_limit(serving_first):
+    from ai.food_understanding.schemas import NutritionExtraction, NutritionRow
+    from backend.client_evidence_gate import _has_implausible_value
+
+    columns, values = ["per 100 g", "per serving"], ["410", "1025"]
+    if serving_first:
+        columns.reverse()
+        values.reverse()
+    table = NutritionExtraction(
+        basis="PER_100_G",
+        serving_size_unit="g",
+        serving_size_value="250",
+        table_columns=columns,
+        table_rows=[NutritionRow(label="energy", values=values, units=["kcal", "kcal"])],
+    )
+    assert not _has_implausible_value(table)
+    assert _has_implausible_value(table.model_copy(update={"serving_size_unit": "ml"}))
+    table.table_rows[0].values[columns.index("per 100 g")] = "1000"
+    assert _has_implausible_value(table)
 
 
 def test_duplicate_reuses_existing_server_path_not_fresh_evidence(monkeypatch, bound_evidence):
